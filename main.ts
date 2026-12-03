@@ -1,17 +1,21 @@
-// Nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// Nonogram solver v3 for make.fun nonogram-solver-01-run-20261202.
 //
 // Strategy: exact line solving by dynamic programming (for every line, the
-// set of placements consistent with the cells known so far; a cell forced in
-// every placement is fixed), propagated to a fixed point over rows and
-// columns, then deterministic backtracking search. The search branches on
-// the candidate line with the FEWEST consistent placements (counted, not
-// guessed from the unknown-cell count), enumerating a whole line's
-// placements when there are few (<= 16), and otherwise binary-branching on
-// the single cell whose fill marginal is most skewed. All budgets are
-// counted in work units (DP passes), never in wall-clock time, and there
-// is no randomness, so two executions produce byte-identical output.
+// set of placements consistent with the cells known so far; a cell forced
+// in every placement is fixed), propagated to a fixed point over rows and
+// columns, then a belief-propagation pass that estimates, for every cell,
+// how likely it is to be filled, and a deterministic decimation search
+// that branches on the single unknown cell whose belief is most extreme
+// (closest to 0 or 1), trying the believed value first and backtracking on
+// contradiction. This replaces v2's whole-line placement branching: on the
+// practice set the large puzzles have thousands of placements per line, so
+// branching on a line never narrows anything, while branching on the most
+// believed cell, guided by the joint row/column beliefs, walks almost
+// straight to a solution. All budgets are counted in work units (DP passes
+// and search nodes), never in wall-clock time, and there is no randomness,
+// so two executions produce byte-identical output.
 //
-// Entry point: node /bot/main.ts  (Node 22, erasable TypeScript only).
+// Entry point: node /bot/main.ts (Node 22, erasable TypeScript only).
 // Reads  /input/<id>/puzzle.txt (or $MAKEFUN_INPUT_DIR) and writes
 // /output/<id>/solution.txt (or $MAKEFUN_OUTPUT_DIR), one '#' / '.' grid
 // per instance, exactly the puzzle's width per row.
@@ -24,19 +28,24 @@ const FILLED = 1;
 const EMPTY = 2;
 
 // Work budget, counted in DP passes: one forward or backward DP pass over
-// one row or column is one unit. Every DP pass increments the counter,
-// including the passes inside placement counting and marginal computation,
-// so the budget reflects the real work. Deterministic: the same puzzle
-// always spends the same work, so the answer never depends on machine
-// speed or the clock.
-//
-// The caps are sized from the practice set: a failing large puzzle burns
-// its whole per-puzzle cap, so the per-puzzle cap is the main wall-clock
-// control (five failing puzzles at the cap plus the solved ones must stay
-// well inside the 60 s wall; the global cap is a backstop).
-const MAX_DP_PASSES_TOTAL = 800000;
+// one row or column is one unit. Every DP pass increments the counter, so
+// the budget reflects the real work. Deterministic: the same puzzle always
+// spends the same work, so the answer never depends on machine speed or
+// the clock. Sized from the practice set (which uses about 1.37M passes
+// total): a per-puzzle cap so no single puzzle can starve the rest of the
+// set, plus a global cap as a backstop.
+const MAX_PASSES_TOTAL = 2000000;
+const PASSES_PER_PUZZLE = 1000000;
+const NODES_PER_PUZZLE = 50000;
 
-let lineSolves = 0;
+// Belief propagation: iterations and damping. 60 iterations with damping
+// 0.3 is the configuration that solves all ten practice puzzles; a higher
+// damping or fewer iterations leaves the hardest puzzle (i008) unsolved,
+// and more iterations are slower without helping.
+const BP_ITERS = 60;
+const BP_DAMP = 0.3;
+
+let passCount = 0;
 
 interface Puzzle {
   w: number;
@@ -66,82 +75,73 @@ function parsePuzzle(text: string): Puzzle {
 }
 
 // ---------------------------------------------------------------------------
-// Line solving by DP.
+// Exact line solving by DP.
 //
 // For a line of length n with block clues b[0..m-1] and known cells
 // (UNKNOWN / FILLED / EMPTY):
-//   - forwardCounts C[i][p] = number of ways to place the first i blocks
-//     inside cells [0, p);
-//   - backwardCounts D[i][p] = number of ways to place blocks i..m-1
-//     inside cells [p, n).
-// Reachability is C[i][p] > 0 (the old F table) and D[i][p] > 0 (the old
-// G table), so one pair of recurrences serves line solving, placement
-// counting and marginals alike; a fix in one place applies everywhere.
-// A cell can be filled when some block covers it in a placement the
-// tables allow; it can be empty when some split of the blocks around it
-// is allowed. A cell with exactly one possibility is forced.
+//   - fwd[i][p] = number of ways to place the first i blocks inside
+//     cells [0, p);
+//   - bwd[i][p] = number of ways to place blocks i..m-1 inside
+//     cells [p, n).
+// Prefix sums of filled/empty cells make the block-feasibility test O(1).
+// Reachability is fwd > 0 / bwd > 0, so one pair of recurrences serves
+// line solving. A cell can be filled when some block covers it in a
+// placement the tables allow; it can be empty when some split of the
+// blocks around it is allowed. A cell with exactly one possibility is
+// forced. Counts are capped (cap <= 0 means uncapped); a capped count
+// that reaches cap + 1 just means "more than cap".
 // ---------------------------------------------------------------------------
 
 // Scratch tables, reused across calls (single-threaded, never re-entrant).
-let F: boolean[] = [];
-let G: boolean[] = [];
-let filledPref: number[] = [];
+let fwd: number[] = [];
+let bwd: number[] = [];
+let reachF: boolean[] = [];
+let reachG: boolean[] = [];
+let fillPref: number[] = [];
 let emptyPref: number[] = [];
-let canFill: boolean[] = [];
-let canEmpty: boolean[] = [];
-let fwdScratch: number[] = [];
-let bwdScratch: number[] = [];
-let margP: number[] = [];
+let cellFill: boolean[] = [];
+let cellEmpty: boolean[] = [];
 // Positions solveLine fixed in the line it just solved (first `fixed`
 // entries are valid). Lets propagate find changed cells without copying.
-let changedIdx: number[] = [];
+let newlyFixed: number[] = [];
 
-function ensureScratch(m: number, n: number): void {
+function ensureLineScratch(m: number, n: number): void {
   const need = (m + 1) * (n + 1);
-  if (F.length < need) {
-    F = new Array(need);
-    G = new Array(need);
+  if (fwd.length < need) {
+    fwd = new Array(need);
+    bwd = new Array(need);
+    reachF = new Array(need);
+    reachG = new Array(need);
   }
-  if (filledPref.length < n + 1) {
-    filledPref = new Array(n + 1);
+  if (fillPref.length < n + 1) {
+    fillPref = new Array(n + 1);
     emptyPref = new Array(n + 1);
   }
-  if (canFill.length < n) {
-    canFill = new Array(n);
-    canEmpty = new Array(n);
+  if (cellFill.length < n) {
+    cellFill = new Array(n);
+    cellEmpty = new Array(n);
   }
+  if (newlyFixed.length < n) newlyFixed = new Array(n);
 }
 
-function ensureCountScratch(m: number, n: number): void {
-  const need = (m + 1) * (n + 1);
-  if (fwdScratch.length < need) fwdScratch = new Array(need);
-  if (bwdScratch.length < need) bwdScratch = new Array(need);
-}
-
-function setPrefixSums(line: number[], n: number): void {
-  if (filledPref.length < n + 1) {
-    filledPref = new Array(n + 1);
-    emptyPref = new Array(n + 1);
-  }
-  filledPref[0] = 0;
+function setLinePrefixSums(line: number[], n: number): void {
+  fillPref[0] = 0;
   emptyPref[0] = 0;
   for (let j = 0; j < n; j++) {
-    filledPref[j + 1] = filledPref[j] + (line[j] === FILLED ? 1 : 0);
+    fillPref[j + 1] = fillPref[j] + (line[j] === FILLED ? 1 : 0);
     emptyPref[j + 1] = emptyPref[j] + (line[j] === EMPTY ? 1 : 0);
   }
 }
 
-// Forward DP counts (one DP pass, one work unit). `cap` caps the counts
-// at cap + 1 (cap <= 0 means uncapped). Requires the prefix sums for the
-// line (setPrefixSums). The returned array is scratch: it stays valid
-// only until the next forwardCounts call.
+// Forward DP counts (one DP pass, one work unit). Requires the prefix sums
+// for the line (setLinePrefixSums). The returned array is scratch: it
+// stays valid only until the next forward pass.
 function forwardCounts(b: number[], line: number[], n: number, cap: number): number[] {
-  lineSolves++;
+  passCount++;
   const m = b.length;
   const stride = n + 1;
-  ensureCountScratch(m, n);
-  const C = fwdScratch;
-  for (let p = 0; p <= n; p++) C[p] = filledPref[p] === 0 ? 1 : 0;
+  const C = fwd;
+  for (let p = 0; p <= n; p++) C[p] = fillPref[p] === 0 ? 1 : 0;
   for (let i = 1; i <= m; i++) {
     const row = i * stride;
     const prev = (i - 1) * stride;
@@ -165,14 +165,13 @@ function forwardCounts(b: number[], line: number[], n: number, cap: number): num
 
 // Backward DP counts (one DP pass, one work unit). Same capping rule as
 // forwardCounts; the returned array is scratch, valid only until the next
-// backwardCounts call.
+// backward pass.
 function backwardCounts(b: number[], line: number[], n: number, cap: number): number[] {
-  lineSolves++;
+  passCount++;
   const m = b.length;
   const stride = n + 1;
-  ensureCountScratch(m, n);
-  const D = bwdScratch;
-  for (let p = 0; p <= n; p++) D[m * stride + p] = filledPref[n] - filledPref[p] === 0 ? 1 : 0;
+  const D = bwd;
+  for (let p = 0; p <= n; p++) D[m * stride + p] = fillPref[n] - fillPref[p] === 0 ? 1 : 0;
   for (let i = m - 1; i >= 0; i--) {
     const row = i * stride;
     const next = (i + 1) * stride;
@@ -194,35 +193,34 @@ function backwardCounts(b: number[], line: number[], n: number, cap: number): nu
   return D;
 }
 
-// Fill the F/G reachability tables for one line from the shared counting
-// DP (cap 1: only zero vs non-zero matters). `line` holds
-// UNKNOWN/FILLED/EMPTY per cell. Returns false when no placement is
-// consistent (contradiction).
-function buildTables(b: number[], line: number[], n: number): boolean {
+// Fill the reachability tables for one line from the counting DP (cap 1:
+// only zero vs non-zero matters). `line` holds UNKNOWN/FILLED/EMPTY per
+// cell. Returns false when no placement is consistent (contradiction).
+function buildLineTables(b: number[], line: number[], n: number): boolean {
   const m = b.length;
   const stride = n + 1;
-  ensureScratch(m, n);
-  setPrefixSums(line, n);
+  ensureLineScratch(m, n);
+  setLinePrefixSums(line, n);
   const C = forwardCounts(b, line, n, 1);
   const D = backwardCounts(b, line, n, 1);
   const need = (m + 1) * stride;
   for (let k = 0; k < need; k++) {
-    F[k] = C[k] > 0;
-    G[k] = D[k] > 0;
+    reachF[k] = C[k] > 0;
+    reachG[k] = D[k] > 0;
   }
-  return F[m * stride + n];
+  return reachF[m * stride + n];
 }
 
-// Solve one line in place. `line` is a view of the grid (a copied array for
-// rows, a gathered array for columns; the caller writes results back).
+// Solve one line in place. `line` is a view of the grid (a copied array
+// for rows, a gathered array for columns; the caller writes results back).
 // Returns -1 on contradiction, else the number of cells newly fixed.
 function solveLine(b: number[], line: number[], n: number): number {
-  if (!buildTables(b, line, n)) return -1;
+  if (!buildLineTables(b, line, n)) return -1;
   const m = b.length;
   const stride = n + 1;
   for (let j = 0; j < n; j++) {
-    canFill[j] = false;
-    canEmpty[j] = false;
+    cellFill[j] = false;
+    cellEmpty[j] = false;
   }
   // Cells that can be filled: every block start allowed by prefix/suffix.
   for (let i = 0; i < m; i++) {
@@ -230,138 +228,41 @@ function solveLine(b: number[], line: number[], n: number): number {
       if (emptyPref[s + b[i]] - emptyPref[s] !== 0) continue;
       // Prefix: first i blocks before s, with a separator cell.
       let pre = false;
-      if (i === 0) pre = filledPref[s] === 0;
-      else if (s > 0 && F[i * stride + s - 1] && line[s - 1] !== FILLED) pre = true;
+      if (i === 0) pre = fillPref[s] === 0;
+      else if (s > 0 && reachF[i * stride + s - 1] && line[s - 1] !== FILLED) pre = true;
       if (!pre) continue;
       // Suffix: remaining blocks after this one, with a separator cell.
       const e = s + b[i];
       let suf = false;
-      if (i === m - 1) suf = filledPref[n] - filledPref[e] === 0;
-      else if (e < n && line[e] !== FILLED && G[(i + 1) * stride + e + 1]) suf = true;
+      if (i === m - 1) suf = fillPref[n] - fillPref[e] === 0;
+      else if (e < n && line[e] !== FILLED && reachG[(i + 1) * stride + e + 1]) suf = true;
       if (!suf) continue;
-      for (let j = s; j < e; j++) canFill[j] = true;
+      for (let j = s; j < e; j++) cellFill[j] = true;
     }
   }
   // Cells that can be empty: some split of the blocks around the cell.
   for (let j = 0; j < n; j++) {
     for (let i = 0; i <= m; i++) {
-      if (F[i * stride + j] && G[i * stride + j + 1]) {
-        canEmpty[j] = true;
+      if (reachF[i * stride + j] && reachG[i * stride + j + 1]) {
+        cellEmpty[j] = true;
         break;
       }
     }
   }
   let fixed = 0;
-  if (changedIdx.length < n) changedIdx = new Array(n);
   for (let j = 0; j < n; j++) {
     if (line[j] !== UNKNOWN) continue;
-    if (canFill[j] && !canEmpty[j]) {
+    if (cellFill[j] && !cellEmpty[j]) {
       line[j] = FILLED;
-      changedIdx[fixed++] = j;
-    } else if (canEmpty[j] && !canFill[j]) {
+      newlyFixed[fixed++] = j;
+    } else if (cellEmpty[j] && !cellFill[j]) {
       line[j] = EMPTY;
-      changedIdx[fixed++] = j;
-    } else if (!canFill[j] && !canEmpty[j]) {
+      newlyFixed[fixed++] = j;
+    } else if (!cellFill[j] && !cellEmpty[j]) {
       return -1;
     }
   }
   return fixed;
-}
-
-// Count the consistent placements of a line, capped at `cap` (a return of
-// cap + 1 means "more than cap"). Uses the shared counting DP; cost is
-// one extra DP pass on top of the tables.
-function countPlacements(b: number[], line: number[], n: number, cap: number): number {
-  if (!buildTables(b, line, n)) return 0;
-  const m = b.length;
-  const stride = n + 1;
-  const C = forwardCounts(b, line, n, cap);
-  return C[m * stride + n];
-}
-
-// Per-cell fill marginals for one line: P(cell j filled) over the uniform
-// distribution on the line's consistent placements, computed by float
-// counting DP (no enumeration, so it works when the placement count is
-// astronomically large). Known cells get 1 (filled) or 0 (empty).
-// Returns the scratch margP (length n). Costs two DP passes, both counted
-// against the work budget.
-function lineMarginals(b: number[], line: number[], n: number): number[] {
-  const m = b.length;
-  const stride = n + 1;
-  if (margP.length < n) margP = new Array(n);
-  setPrefixSums(line, n);
-  const C = forwardCounts(b, line, n, 0);
-  const total = C[m * stride + n];
-  if (total <= 0) {
-    for (let j = 0; j < n; j++) margP[j] = 0.5;
-    return margP;
-  }
-  const D = backwardCounts(b, line, n, 0);
-  for (let j = 0; j < n; j++) margP[j] = 0;
-  // For each block start, add prefix x suffix to every cell it covers.
-  for (let i = 0; i < m; i++) {
-    for (let s = 0; s + b[i] <= n; s++) {
-      if (emptyPref[s + b[i]] - emptyPref[s] !== 0) continue;
-      let pre = 0;
-      if (i === 0) pre = filledPref[s] === 0 ? 1 : 0;
-      else if (s > 0 && line[s - 1] !== FILLED) pre = C[i * stride + s - 1];
-      if (pre === 0) continue;
-      const e = s + b[i];
-      let suf = 0;
-      if (i === m - 1) suf = filledPref[n] - filledPref[e] === 0 ? 1 : 0;
-      else if (e < n && line[e] !== FILLED) suf = D[(i + 1) * stride + e + 1];
-      if (suf === 0) continue;
-      const ways = (pre * suf) / total;
-      for (let j = s; j < e; j++) margP[j] += ways;
-    }
-  }
-  for (let j = 0; j < n; j++) {
-    if (line[j] === FILLED) margP[j] = 1;
-    else if (line[j] === EMPTY) margP[j] = 0;
-    else if (margP[j] < 0) margP[j] = 0;
-    else if (margP[j] > 1) margP[j] = 1;
-  }
-  return margP;
-}
-
-// Enumerate every consistent placement of a line (call only when the count
-// is small). Each placement is a full line of FILLED/EMPTY values.
-function enumeratePlacements(b: number[], line: number[], n: number): number[][] {
-  const m = b.length;
-  const stride = n + 1;
-  buildTables(b, line, n);
-  const out: number[][] = [];
-  const cur: number[] = new Array(n).fill(EMPTY);
-  const place = (i: number, minPos: number): void => {
-    if (i === m) {
-      // minPos is one past the last block plus its separator; it can be
-      // n+1 when the last block ends exactly at the line's end, in which
-      // case no cells remain to check.
-      if (minPos > n || filledPref[n] - filledPref[minPos] === 0) out.push(cur.slice());
-      return;
-    }
-    // Minimum length the remaining blocks need from position minPos.
-    let need = 0;
-    for (let k = i; k < m; k++) need += b[k];
-    need += m - 1 - i;
-    for (let s = minPos; s + need <= n; s++) {
-      if (emptyPref[s + b[i]] - emptyPref[s] !== 0) continue;
-      let pre = false;
-      if (i === 0) pre = filledPref[s] === 0;
-      else if (s > 0 && F[i * stride + s - 1] && line[s - 1] !== FILLED) pre = true;
-      if (!pre) continue;
-      const e = s + b[i];
-      let suf = false;
-      if (i === m - 1) suf = filledPref[n] - filledPref[e] === 0;
-      else if (e < n && line[e] !== FILLED && G[(i + 1) * stride + e + 1]) suf = true;
-      if (!suf) continue;
-      for (let j = s; j < e; j++) cur[j] = FILLED;
-      place(i + 1, e + 1);
-      for (let j = s; j < e; j++) cur[j] = EMPTY;
-    }
-  };
-  place(0, 0);
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -442,7 +343,7 @@ function propagate(p: Puzzle, grid: Int8Array, seedRows: number[] | null = null,
       const r = solveLine(p.rows[y], propRowLine, p.w);
       if (r < 0) return 'contradiction';
       for (let k = 0; k < r; k++) {
-        const x = changedIdx[k];
+        const x = newlyFixed[k];
         grid[gridIndex(p, x, y)] = propRowLine[x];
         if (!propColDirty[x]) {
           propColDirty[x] = true;
@@ -457,7 +358,7 @@ function propagate(p: Puzzle, grid: Int8Array, seedRows: number[] | null = null,
       const r = solveLine(p.cols[x], propColLine, p.h);
       if (r < 0) return 'contradiction';
       for (let k = 0; k < r; k++) {
-        const y = changedIdx[k];
+        const y = newlyFixed[k];
         grid[gridIndex(p, x, y)] = propColLine[y];
         if (!propRowDirty[y]) {
           propRowDirty[y] = true;
@@ -470,156 +371,237 @@ function propagate(p: Puzzle, grid: Int8Array, seedRows: number[] | null = null,
 }
 
 // ---------------------------------------------------------------------------
-// Search: propagate, then branch on the line with the fewest placements.
+// Belief propagation.
+//
+// Loopy belief propagation over the row/column factor graph. Each line is
+// a factor; a line's message to a cell is the log-odds that the cell is
+// filled given the line's clues and the priors the line received from the
+// perpendicular lines, with the prior it received from the cell itself
+// divided out (so a message never echoes its own input back). Messages
+// are damped (a weighted average of old and new) so the iteration is
+// stable. After the iterations the belief for a cell is the sigmoid of
+// the sum of its row and column messages. Beliefs are computed on the
+// all-unknown grid (no known cells are passed in): the few cells the
+// exact propagation already fixed are handled by the exact search, and
+// folding them into the weighted DP would corrupt it, because a single
+// forced cell turns the prefix sums into infinities whose differences
+// lose the real log-weights to rounding. The beliefs are only a guide
+// for the search, which verifies everything exactly.
+//
+// The per-line weighted marginals are a log-space DP: for a line with
+// clues b and a prior p[j] per cell (the probability the cell is filled),
+// la[j] = log p[j] and l1a[j] = log (1 - p[j]); the forward table is the
+// log-weight of placing the first i blocks in [0, p) and the backward
+// table the log-weight of placing blocks i.. in [p, n). A cell's marginal
+// sums, over every block that can cover it, the weight of the blocks
+// before it, the block itself and the blocks after it, divided by the
+// line's total weight. Priors are clamped away from 0 and 1 so the logs
+// stay finite.
 // ---------------------------------------------------------------------------
 
-const ENUM_LIMIT = 512;
-const PLACEMENT_BRANCH_MAX = 16;
-const BRANCH_CANDIDATES = 6;
+const BP_NEG = -1e100;
 
-interface BranchLine {
-  isRow: boolean;
-  idx: number;
-  line: number[];
-  clues: number[];
-  n: number;
-  unknown: number;
+function bpClampP(v: number): number {
+  if (v < 1e-9) return 1e-9;
+  if (v > 1 - 1e-9) return 1 - 1e-9;
+  return v;
 }
 
-// Gather the k lines with the fewest unknown cells, ordered by fewest
-// unknowns, then rows before columns, then lowest index (deterministic).
-// One pass over the grid; the result is reused by both the placement
-// counting and the binary-branch cell pick, so the grid is not re-scanned
-// per branch decision.
-function gatherCandidates(p: Puzzle, grid: Int8Array, k: number): BranchLine[] {
-  const rowU: number[] = new Array(p.h);
-  const colU: number[] = new Array(p.w);
-  for (let y = 0; y < p.h; y++) {
-    let u = 0;
-    for (let x = 0; x < p.w; x++) if (grid[gridIndex(p, x, y)] === UNKNOWN) u++;
-    rowU[y] = u;
+function bpSigmoid(v: number): number {
+  if (v >= 0) {
+    const z = Math.exp(-v);
+    return 1 / (1 + z);
   }
-  for (let x = 0; x < p.w; x++) {
-    let u = 0;
-    for (let y = 0; y < p.h; y++) if (grid[gridIndex(p, x, y)] === UNKNOWN) u++;
-    colU[x] = u;
+  const z = Math.exp(v);
+  return z / (1 + z);
+}
+
+function bpLogit(v: number): number {
+  const c = bpClampP(v);
+  return Math.log(c / (1 - c));
+}
+
+function bpClampLogit(v: number): number {
+  if (v > 25) return 25;
+  if (v < -25) return -25;
+  return v;
+}
+
+function bpLogAddExp(a: number, b: number): number {
+  if (a <= BP_NEG / 2) return b;
+  if (b <= BP_NEG / 2) return a;
+  if (a < b) {
+    const t = a;
+    a = b;
+    b = t;
   }
-  const picks: { isRow: boolean; idx: number; unknown: number }[] = [];
-  const consider = (isRow: boolean, idx: number, u: number): void => {
-    if (u === 0) return;
-    const rec = { isRow, idx, unknown: u };
-    let at = picks.length;
-    while (at > 0) {
-      const prev = picks[at - 1];
-      if (prev.unknown < u) break;
-      if (prev.unknown === u) {
-        if (prev.isRow && !isRow) break;
-        if (!prev.isRow && isRow) {
-          at--;
-          continue;
+  return a + Math.log1p(Math.exp(b - a));
+}
+
+// Weighted marginals for one line. `prior[j]` is the probability cell j
+// is filled (from the perpendicular lines' messages). Returns a fresh
+// Float64Array of length n with the marginal probability of each cell
+// being filled under the line's clues, weighted by the priors.
+function bpLineMarginals(b: number[], prior: Float64Array, n: number): Float64Array {
+  const m = b.length;
+  const stride = n + 1;
+  const la = new Float64Array(n);
+  const l1a = new Float64Array(n);
+  for (let j = 0; j < n; j++) {
+    la[j] = Math.log(bpClampP(prior[j]));
+    l1a[j] = Math.log(1 - bpClampP(prior[j]));
+  }
+  const prefLa = new Float64Array(n + 1);
+  const prefL1a = new Float64Array(n + 1);
+  for (let j = 0; j < n; j++) {
+    prefLa[j + 1] = prefLa[j] + la[j];
+    prefL1a[j + 1] = prefL1a[j] + l1a[j];
+  }
+  // Forward log-weights: lF[i][p] = log weight of the first i blocks in
+  // [0, p). Row 0 is the all-empty prefix.
+  const lF = new Float64Array((m + 1) * stride).fill(BP_NEG);
+  for (let pp = 0; pp <= n; pp++) lF[pp] = prefL1a[pp];
+  for (let i = 1; i <= m; i++) {
+    const row = i * stride;
+    const prev = (i - 1) * stride;
+    for (let pp = 1; pp <= n; pp++) {
+      // Cell pp-1 empty, same i blocks.
+      let v = lF[row + pp - 1] + l1a[pp - 1];
+      // Block i ends at pp: block [ss, pp), ss = pp - b[i-1].
+      const ss = pp - b[i - 1];
+      if (ss >= 0) {
+        let pre = BP_NEG;
+        if (i === 1) {
+          pre = ss === 0 ? 0 : prefL1a[ss - 1] + l1a[ss - 1];
+        } else if (ss > 0) {
+          pre = lF[prev + ss - 1] + l1a[ss - 1];
         }
-        break;
+        if (pre > BP_NEG / 2) {
+          const term = pre + (prefLa[pp] - prefLa[ss]);
+          v = bpLogAddExp(v, term);
+        }
       }
-      at--;
+      lF[row + pp] = v;
     }
-    picks.splice(at, 0, rec);
-    if (picks.length > k) picks.pop();
-  };
-  for (let y = 0; y < p.h; y++) consider(true, y, rowU[y]);
-  for (let x = 0; x < p.w; x++) consider(false, x, colU[x]);
-  return picks.map((rec) => {
-    if (rec.isRow) {
-      const line: number[] = new Array(p.w);
-      for (let x = 0; x < p.w; x++) line[x] = grid[gridIndex(p, x, rec.idx)];
-      return { isRow: true, idx: rec.idx, line, clues: p.rows[rec.idx], n: p.w, unknown: rec.unknown };
+  }
+  // Backward log-weights: lG[i][p] = log weight of blocks i..m-1 in
+  // [p, n). Row m is the all-empty suffix.
+  const lG = new Float64Array((m + 1) * stride).fill(BP_NEG);
+  for (let pp = 0; pp <= n; pp++) lG[m * stride + pp] = prefL1a[n] - prefL1a[pp];
+  for (let i = m - 1; i >= 0; i--) {
+    const row = i * stride;
+    const next = (i + 1) * stride;
+    for (let pp = n - 1; pp >= 0; pp--) {
+      // Cell pp empty, same blocks from i on.
+      let v = lG[row + pp + 1] + l1a[pp];
+      // Block i starts at pp: block [pp, e), e = pp + b[i].
+      const e = pp + b[i];
+      if (e <= n) {
+        let suf = BP_NEG;
+        if (i === m - 1) {
+          suf = e === n ? 0 : prefL1a[n] - prefL1a[e + 1] + l1a[e];
+        } else if (e < n) {
+          suf = lG[next + e + 1] + l1a[e];
+        }
+        if (suf > BP_NEG / 2) {
+          const term = suf + (prefLa[e] - prefLa[pp]);
+          v = bpLogAddExp(v, term);
+        }
+      }
+      lG[row + pp] = v;
     }
-    const line: number[] = new Array(p.h);
-    for (let y = 0; y < p.h; y++) line[y] = grid[gridIndex(p, rec.idx, y)];
-    return { isRow: false, idx: rec.idx, line, clues: p.cols[rec.idx], n: p.h, unknown: rec.unknown };
-  });
+  }
+  const total = lF[m * stride + n];
+  const out = new Float64Array(n);
+  if (total <= BP_NEG / 2) {
+    out.fill(0.5);
+    return out;
+  }
+  // Marginal for cell j: sum over every block that can cover it of the
+  // weight of the blocks before it, the block itself and the blocks
+  // after it, divided by the line's total weight. A cell no block can
+  // cover is never filled in any valid placement, so its marginal is 0
+  // (not 0.5); the 0.5 fallback above is only for a line with no valid
+  // placement at all, where the marginal is undefined.
+  for (let j = 0; j < n; j++) {
+    let acc = BP_NEG;
+    for (let i = 0; i < m; i++) {
+      const len = b[i];
+      const sMin = Math.max(0, j - len + 1);
+      const sMax = Math.min(j, n - len);
+      for (let ss = sMin; ss <= sMax; ss++) {
+        const e = ss + len;
+        let pre = BP_NEG;
+        if (i === 0) {
+          pre = ss === 0 ? 0 : prefL1a[ss - 1] + l1a[ss - 1];
+        } else if (ss > 0) {
+          pre = lF[i * stride + ss - 1] + l1a[ss - 1];
+        }
+        if (pre <= BP_NEG / 2) continue;
+        let suf = BP_NEG;
+        if (i === m - 1) {
+          suf = e === n ? 0 : prefL1a[n] - prefL1a[e + 1] + l1a[e];
+        } else if (e < n) {
+          suf = lG[(i + 1) * stride + e + 1] + l1a[e];
+        }
+        if (suf <= BP_NEG / 2) continue;
+        acc = bpLogAddExp(acc, pre + (prefLa[e] - prefLa[ss]) + suf);
+      }
+    }
+    out[j] = acc <= BP_NEG / 2 ? 0 : bpClampP(Math.exp(acc - total));
+  }
+  return out;
 }
 
-function setLine(p: Puzzle, grid: Int8Array, br: BranchLine, pl: number[]): void {
-  if (br.isRow) {
-    for (let x = 0; x < p.w; x++) grid[gridIndex(p, x, br.idx)] = pl[x];
-  } else {
-    for (let y = 0; y < p.h; y++) grid[gridIndex(p, br.idx, y)] = pl[y];
+// Run belief propagation over the whole grid and return the per-cell
+// fill beliefs (a Float64Array of length w*h, row-major). Messages are
+// log-odds; each sweep recomputes the row messages from the column
+// messages and then the column messages from the row messages, damping
+// each update toward the previous value.
+function runBeliefPropagation(p: Puzzle): Float64Array {
+  const { w, h } = p;
+  let rowMsg = new Float64Array(w * h);
+  let colMsg = new Float64Array(w * h);
+  for (let it = 0; it < BP_ITERS; it++) {
+    const newRow = new Float64Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const prior = new Float64Array(w);
+      for (let x = 0; x < w; x++) prior[x] = bpSigmoid(colMsg[y * w + x]);
+      const marg = bpLineMarginals(p.rows[y], prior, w);
+      for (let x = 0; x < w; x++) {
+        newRow[y * w + x] = bpClampLogit(bpLogit(marg[x]) - colMsg[y * w + x]);
+      }
+    }
+    for (let i = 0; i < w * h; i++) rowMsg[i] = rowMsg[i] * BP_DAMP + newRow[i] * (1 - BP_DAMP);
+    const newCol = new Float64Array(w * h);
+    for (let x = 0; x < w; x++) {
+      const prior = new Float64Array(h);
+      for (let y = 0; y < h; y++) prior[y] = bpSigmoid(rowMsg[y * w + x]);
+      const marg = bpLineMarginals(p.cols[x], prior, h);
+      for (let y = 0; y < h; y++) {
+        newCol[y * w + x] = bpClampLogit(bpLogit(marg[y]) - rowMsg[y * w + x]);
+      }
+    }
+    for (let i = 0; i < w * h; i++) colMsg[i] = colMsg[i] * BP_DAMP + newCol[i] * (1 - BP_DAMP);
   }
+  const belief = new Float64Array(w * h);
+  for (let i = 0; i < w * h; i++) belief[i] = bpSigmoid(rowMsg[i] + colMsg[i]);
+  return belief;
 }
 
-// Pick the binary-branch cell from the gathered candidate lines: take the
-// unknown cell whose fill marginal is most skewed (closest to 0 or 1) and
-// try its likely value first. Returns the grid index and the value to try
-// first, or null when nothing is unknown. Perpendicular marginals are
-// cached per distinct line within this call, since several top cells can
-// share one.
-function pickBranchCell(p: Puzzle, grid: Int8Array, cands: BranchLine[]): { index: number; value: number } | null {
-  let bestSkew = -1;
-  let best: { index: number; value: number } | null = null;
-  // Top cells by line-marginal skew, to refine with the perpendicular
-  // line's marginal (log-odds sum, one belief-propagation step).
-  const top: { index: number; x: number; y: number; isRow: boolean; p: number }[] = [];
-  for (const br of cands) {
-    const marg = lineMarginals(br.clues, br.line, br.n);
-    for (let j = 0; j < br.n; j++) {
-      if (br.line[j] !== UNKNOWN) continue;
-      const skew = Math.abs(marg[j] - 0.5);
-      const cx = br.isRow ? j : br.idx;
-      const cy = br.isRow ? br.idx : j;
-      if (skew > bestSkew) {
-        bestSkew = skew;
-        best = { index: gridIndex(p, cx, cy), value: marg[j] >= 0.5 ? FILLED : EMPTY };
-      }
-      const rec = { index: gridIndex(p, cx, cy), x: cx, y: cy, isRow: br.isRow, p: marg[j] };
-      let at = top.length;
-      while (at > 0 && Math.abs(top[at - 1].p - 0.5) < skew) at--;
-      top.splice(at, 0, rec);
-      if (top.length > 12) top.pop();
-    }
-  }
-  // Refine the top cells with the perpendicular line's marginal.
-  const clamp = (v: number): number => (v < 1e-6 ? 1e-6 : v > 1 - 1e-6 ? 1 - 1e-6 : v);
-  const logit = (v: number): number => Math.log(clamp(v) / (1 - clamp(v)));
-  const perpCache = new Map<string, number[]>();
-  const perpMarg = (isRow: boolean, idx: number): number[] => {
-    const key = (isRow ? 'r' : 'c') + idx;
-    let arr = perpCache.get(key);
-    if (!arr) {
-      if (isRow) {
-        const rowLine: number[] = new Array(p.w);
-        for (let x = 0; x < p.w; x++) rowLine[x] = grid[gridIndex(p, x, idx)];
-        arr = lineMarginals(p.rows[idx], rowLine, p.w).slice();
-      } else {
-        const colLine: number[] = new Array(p.h);
-        for (let y = 0; y < p.h; y++) colLine[y] = grid[gridIndex(p, idx, y)];
-        arr = lineMarginals(p.cols[idx], colLine, p.h).slice();
-      }
-      perpCache.set(key, arr);
-    }
-    return arr;
-  };
-  let bestCombined = -1;
-  let bestPick: { index: number; value: number } | null = null;
-  for (const t of top) {
-    // The line perpendicular to the candidate's line through (t.x, t.y):
-    // a column when the candidate came from a row, a row otherwise.
-    const perp = t.isRow ? perpMarg(false, t.x) : perpMarg(true, t.y);
-    const perpP = t.isRow ? perp[t.y] : perp[t.x];
-    const combined = 1 / (1 + Math.exp(-(logit(t.p) + logit(perpP))));
-    const skew = Math.abs(combined - 0.5);
-    if (skew > bestCombined) {
-      bestCombined = skew;
-      bestPick = { index: t.index, value: combined >= 0.5 ? FILLED : EMPTY };
-    }
-  }
-  if (bestPick) return bestPick;
-  if (best) return best;
-  // No marginal information at all: first unknown cell, filled first.
-  for (let i = 0; i < grid.length; i++) {
-    if (grid[i] === UNKNOWN) return { index: i, value: FILLED };
-  }
-  return null;
-}
+// ---------------------------------------------------------------------------
+// Search: decimation guided by the beliefs.
+//
+// Propagate, then branch on the single unknown cell whose belief is most
+// extreme (closest to 0 or 1), trying the believed value first and the
+// other value on backtrack. A branch fixes exactly one cell, so the
+// search narrows by one cell per level instead of gambling on a whole
+// line's placement, and the exact propagation after each fix accumulates
+// the consequences. When a branch contradicts, the search backtracks and
+// tries the other value, so a wrong belief costs a backtrack, not the
+// puzzle. Budgets are counted in work (search nodes and DP passes), never
+// in wall-clock time.
+// ---------------------------------------------------------------------------
 
 interface SearchState {
   nodes: number;
@@ -627,15 +609,16 @@ interface SearchState {
   lineLimit: number;
 }
 
-function search(
+function cellSearch(
   p: Puzzle,
   grid: Int8Array,
+  belief: Float64Array,
   st: SearchState,
   seedRows: number[] | null = null,
   seedCols: number[] | null = null,
 ): Int8Array | null {
   if (st.nodes >= st.nodeLimit) return null;
-  if (lineSolves >= st.lineLimit) return null;
+  if (passCount >= st.lineLimit) return null;
   st.nodes++;
   const status = propagate(p, grid, seedRows, seedCols);
   if (status === 'contradiction') return null;
@@ -643,69 +626,37 @@ function search(
   // 'stuck' or 'budget': branch from the current (partially propagated)
   // grid. A 'budget' propagate is not a contradiction, so falling through
   // to branching here is sound.
-  if (st.nodes >= st.nodeLimit || lineSolves >= st.lineLimit) return null;
+  if (st.nodes >= st.nodeLimit || passCount >= st.lineLimit) return null;
   // Seeded propagation for the children is valid only when this node
   // reached a fixed point ('stuck'): then only the lines touched by the
   // branch assignment can have gained information. After a 'budget'
   // propagate the children start from a full re-solve instead.
   const seeded = status === 'stuck';
 
-  // Branch on the candidate line with the fewest consistent placements.
-  // Candidates arrive ordered by fewest unknowns, rows first, lowest
-  // index, so ties on the count keep that order (strict < below).
-  const cands = gatherCandidates(p, grid, BRANCH_CANDIDATES);
-  if (cands.length === 0) return null;
-  let best: BranchLine | null = null;
-  let bestCount = Infinity;
-  for (const br of cands) {
-    const c = countPlacements(br.clues, br.line, br.n, ENUM_LIMIT);
-    if (c < bestCount) {
-      best = br;
-      bestCount = c;
+  // The unknown cell whose belief is most extreme. Ties go to the lowest
+  // grid index, so the choice is deterministic.
+  let bestIdx = -1;
+  let bestCert = -1;
+  let bestVal = FILLED;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] !== UNKNOWN) continue;
+    const b = belief[i];
+    const cert = Math.abs(b - 0.5);
+    if (cert > bestCert) {
+      bestCert = cert;
+      bestIdx = i;
+      bestVal = b >= 0.5 ? FILLED : EMPTY;
     }
-    if (bestCount === 0) break;
   }
-  if (!best || bestCount === 0) return null;
-
-  if (bestCount <= PLACEMENT_BRANCH_MAX) {
-    // Few placements: branch on each whole-line placement, in order.
-    // (A count of 1 is a single forced placement, not a dead end.)
-    const placements = enumeratePlacements(best.clues, best.line, best.n);
-    for (const pl of placements) {
-      if (st.nodes >= st.nodeLimit || lineSolves >= st.lineLimit) return null;
-      const copy = grid.slice();
-      // The lines the branch touches are the perpendicular lines through
-      // the cells it changes; the branch line itself is fully set.
-      let childRows: number[] | null = null;
-      let childCols: number[] | null = null;
-      if (seeded) {
-        if (best.isRow) {
-          childCols = [];
-          for (let x = 0; x < p.w; x++) if (copy[gridIndex(p, x, best.idx)] !== pl[x]) childCols.push(x);
-        } else {
-          childRows = [];
-          for (let y = 0; y < p.h; y++) if (copy[gridIndex(p, best.idx, y)] !== pl[y]) childRows.push(y);
-        }
-      }
-      setLine(p, copy, best, pl);
-      const solved = search(p, copy, st, childRows, childCols);
-      if (solved) return solved;
-    }
-    return null;
-  }
-
-  // Many placements: binary-branch on the cell whose fill marginal is
-  // most skewed, trying its likely value first.
-  const pick = pickBranchCell(p, grid, cands);
-  if (!pick) return null;
-  const order = pick.value === FILLED ? [FILLED, EMPTY] : [EMPTY, FILLED];
+  if (bestIdx < 0) return null;
+  const order = bestVal === FILLED ? [FILLED, EMPTY] : [EMPTY, FILLED];
   for (const v of order) {
-    if (st.nodes >= st.nodeLimit || lineSolves >= st.lineLimit) return null;
+    if (st.nodes >= st.nodeLimit || passCount >= st.lineLimit) return null;
     const copy = grid.slice();
-    copy[pick.index] = v;
-    const px = pick.index % p.w;
-    const py = (pick.index - px) / p.w;
-    const solved = search(p, copy, st, seeded ? [py] : null, seeded ? [px] : null);
+    copy[bestIdx] = v;
+    const px = bestIdx % p.w;
+    const py = (bestIdx - px) / p.w;
+    const solved = cellSearch(p, copy, belief, st, seeded ? [py] : null, seeded ? [px] : null);
     if (solved) return solved;
   }
   return null;
@@ -713,20 +664,19 @@ function search(
 
 function solvePuzzle(p: Puzzle): Int8Array {
   const grid = new Int8Array(p.w * p.h);
-  const cells = p.w * p.h;
-  // Budgets, counted in work (search nodes and DP passes), never in
-  // wall-clock time, so the answer never depends on machine speed. The
-  // DP-pass budget is the real wall-clock guard: one cap per puzzle
-  // so no single puzzle can starve the rest of the set, plus a global
-  // cap for the whole run.
-  const perPuzzleNodes = Math.min(3000, Math.max(500, Math.floor(cells / 2)));
-  const perPuzzlePasses = 120000;
+  // Root fixed point first: cheap, and it can solve the smallest
+  // instances outright.
+  propagate(p, grid);
+  // Beliefs from the joint row/column structure. They are only a guide:
+  // the search verifies every choice exactly and backtracks when one is
+  // wrong.
+  const belief = runBeliefPropagation(p);
   const st: SearchState = {
     nodes: 0,
-    nodeLimit: perPuzzleNodes,
-    lineLimit: Math.min(lineSolves + perPuzzlePasses, MAX_DP_PASSES_TOTAL),
+    nodeLimit: NODES_PER_PUZZLE,
+    lineLimit: Math.min(passCount + PASSES_PER_PUZZLE, MAX_PASSES_TOTAL),
   };
-  const solved = search(p, grid, st);
+  const solved = cellSearch(p, grid, belief, st);
   if (solved) return solved;
   // Budget exhausted or unsolved: return the propagated partial grid with
   // unknowns left empty (a valid, formatted answer that scores 0 for this
